@@ -14,7 +14,7 @@
 substitutions:
   device_name: fronus-inverter
   friendly_name: Fronus Inverter
-  fw_version: "0.2.0"
+  fw_version: "0.3.0"
   timezone: Asia/Karachi
   web_user: !secret web_username
   web_pass: !secret web_password
@@ -35,8 +35,12 @@ esp32:
   framework:
     type: esp-idf
 
+# Logs: warnings and errors only, unless "Debug logs" is switched on (web page).
 logger:
-  level: INFO
+  level: DEBUG              # most detail compiled in, so the switch can show it
+  initial_level: WARN
+  logs:
+    component: ERROR        # hides "took a long time" timing notes outside debug mode
 
 wifi:
   id: wifi_id
@@ -233,6 +237,22 @@ output:
       possible_values: [0, 1, 2, 3]    # 0 utility, 1 solar, 2 solar + utility, 3 solar only
 
 switch:
+  - platform: template
+    id: debug_logs
+    name: "Debug logs"
+    icon: mdi:bug
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_on_action:
+      - lambda: |-
+          logger::global_logger->set_log_level(ESPHOME_LOG_LEVEL_DEBUG);
+          logger::global_logger->set_log_level("component", ESPHOME_LOG_LEVEL_DEBUG);
+    turn_off_action:
+      - lambda: |-
+          logger::global_logger->set_log_level(ESPHOME_LOG_LEVEL_WARN);
+          logger::global_logger->set_log_level("component", ESPHOME_LOG_LEVEL_ERROR);
+
   - platform: gpio
     id: grid_cut_relay
     pin: ${grid_relay_pin}
@@ -323,17 +343,74 @@ interval:
           s.mode = mode.empty() ? 0 : mode[0];
           fronus::queue.push(s);
 
-  # Send queued readings, up to 20 per request, backing off while it fails.
-  # Every 10 s, so the backend is never more than ~20 s behind the inverter.
-  - interval: 10s
+  # Upload: the HTTPS request runs in a background task (uploader.h), so the
+  # main loop never waits on the network. This checks every second whether a
+  # send finished, and starts the next one: within 10 s of the last, or at once
+  # while a backlog remains.
+  - interval: 1s
     then:
       - lambda: |-
+          // 1. Collect a finished send.
+          if (fronus::upload.done) {
+            const int code = fronus::upload.status;
+            const std::string reply = fronus::upload.reply;
+            const size_t n = fronus::upload.count;
+            fronus::upload.done = false;
+
+            // Settings changed in the app come back in the reply; apply them once.
+            if (code >= 200 && code < 300 && !reply.empty()) {
+              json::parse_json(reply, [&](JsonObject root) -> bool {
+                if (!root["settings_rev"].is<uint32_t>() || !root["settings"].is<JsonObject>()) return true;
+                const uint32_t rev = root["settings_rev"].as<uint32_t>();
+                if (rev <= id(settings_rev)) return true;
+                JsonObject s = root["settings"].as<JsonObject>();
+                if (s["grid_mode"].is<const char *>()) {
+                  const std::string gm = s["grid_mode"].as<std::string>();
+                  const int idx = gm == "auto" ? 0 : (gm == "off" ? 2 : 1);
+                  auto call = id(grid_mode).make_call(); call.set_index(idx); call.perform();
+                }
+                if (s["grid_on_soc"].is<float>()) { auto c = id(grid_on_soc).make_call(); c.set_value(s["grid_on_soc"].as<float>()); c.perform(); }
+                if (s["grid_off_soc"].is<float>()) { auto c = id(grid_off_soc).make_call(); c.set_value(s["grid_off_soc"].as<float>()); c.perform(); }
+                // Inverter settings: only send a command when the value really differs (saves its EEPROM).
+                if (s["output_priority"].is<int>()) {
+                  const int v = s["output_priority"].as<int>();
+                  if (v >= 0 && v <= 2 && (std::isnan(id(s_out_prio).state) || (int) id(s_out_prio).state != v)) id(out_prio_cmd).set_value(v);
+                }
+                if (s["charger_priority"].is<int>()) {
+                  const int v = s["charger_priority"].as<int>();
+                  if (v >= 0 && v <= 3 && (std::isnan(id(s_chg_prio).state) || (int) id(s_chg_prio).state != v)) id(chg_prio_cmd).set_value(v);
+                }
+                id(settings_rev) = rev;
+                ESP_LOGI("settings", "Applied settings revision %u from the backend", (unsigned) rev);
+                return true;
+              });
+            }
+
+            char msg[80];
+            if (code >= 200 && code < 300) {
+              fronus::queue.pop(n);
+              fronus::backoff_ms = 0;
+              fronus::next_try_ms = millis() + (fronus::queue.size() > 0 ? 1000 : 10000);
+              snprintf(msg, sizeof(msg), "OK: sent %u, %u queued", (unsigned) n, (unsigned) fronus::queue.size());
+              ESP_LOGD("upload", "%s", msg);
+            } else {
+              fronus::backoff_ms = fronus::backoff_ms ? std::min<uint32_t>(fronus::backoff_ms * 2, 300000) : 30000;
+              fronus::next_try_ms = millis() + fronus::backoff_ms;
+              if (code < 0) snprintf(msg, sizeof(msg), "Failed: no response, retry in %us", (unsigned) (fronus::backoff_ms / 1000));
+              else snprintf(msg, sizeof(msg), "Failed: HTTP %d, retry in %us", code, (unsigned) (fronus::backoff_ms / 1000));
+              ESP_LOGW("upload", "%s", msg);
+            }
+            if (id(t_upload).state != msg) id(t_upload).publish_state(msg);
+          }
+
+          // 2. Start the next send when it is due.
           const std::string url = id(backend_url).state;
           if (url.empty()) {
             if (id(t_upload).state != "Off: no backend URL")
               id(t_upload).publish_state("Off: no backend URL");
             return;
           }
+          if (fronus::upload.busy || fronus::upload.done) return;
           if (fronus::queue.size() == 0 || !id(wifi_id).is_connected()) return;
           if (static_cast<int32_t>(millis() - fronus::next_try_ms) < 0) return;
 
@@ -374,67 +451,5 @@ interval:
           meta += '}';
 
           size_t n = 0;
-          const std::string body = fronus::build_batch(meta, 20, n);
-          std::vector<http_request::Header> headers = {
-            {"Content-Type", "application/json"},
-            {"Accept", "application/json"},
-          };
-          const std::string token = id(backend_token).state;
-          if (!token.empty()) headers.push_back({"Authorization", "Bearer " + token});
-
-          auto resp = id(http_client).post(url, body, headers);
-          const int code = resp ? resp->status_code : -1;
-          std::string reply;
-          if (resp && code >= 200 && code < 300) {
-            uint8_t buf[256];
-            for (int i = 0; i < 16 && reply.size() < 3072; i++) {
-              const int r = resp->read(buf, sizeof(buf));
-              if (r <= 0) break;
-              reply.append(reinterpret_cast<const char *>(buf), r);
-            }
-          }
-          if (resp) resp->end();
-
-          // Settings changed in the app come back in the reply; apply them once.
-          if (!reply.empty()) {
-            json::parse_json(reply, [&](JsonObject root) -> bool {
-              if (!root["settings_rev"].is<uint32_t>() || !root["settings"].is<JsonObject>()) return true;
-              const uint32_t rev = root["settings_rev"].as<uint32_t>();
-              if (rev <= id(settings_rev)) return true;
-              JsonObject s = root["settings"].as<JsonObject>();
-              if (s["grid_mode"].is<const char *>()) {
-                const std::string gm = s["grid_mode"].as<std::string>();
-                const int idx = gm == "auto" ? 0 : (gm == "off" ? 2 : 1);
-                auto call = id(grid_mode).make_call(); call.set_index(idx); call.perform();
-              }
-              if (s["grid_on_soc"].is<float>()) { auto c = id(grid_on_soc).make_call(); c.set_value(s["grid_on_soc"].as<float>()); c.perform(); }
-              if (s["grid_off_soc"].is<float>()) { auto c = id(grid_off_soc).make_call(); c.set_value(s["grid_off_soc"].as<float>()); c.perform(); }
-              // Inverter settings: only send a command when the value really differs (saves its EEPROM).
-              if (s["output_priority"].is<int>()) {
-                const int v = s["output_priority"].as<int>();
-                if (v >= 0 && v <= 2 && (std::isnan(id(s_out_prio).state) || (int) id(s_out_prio).state != v)) id(out_prio_cmd).set_value(v);
-              }
-              if (s["charger_priority"].is<int>()) {
-                const int v = s["charger_priority"].as<int>();
-                if (v >= 0 && v <= 3 && (std::isnan(id(s_chg_prio).state) || (int) id(s_chg_prio).state != v)) id(chg_prio_cmd).set_value(v);
-              }
-              id(settings_rev) = rev;
-              ESP_LOGI("settings", "Applied settings revision %u from the backend", (unsigned) rev);
-              return true;
-            });
-          }
-
-          char msg[80];
-          if (code >= 200 && code < 300) {
-            fronus::queue.pop(n);
-            fronus::backoff_ms = 0;
-            fronus::next_try_ms = millis();
-            snprintf(msg, sizeof(msg), "OK: sent %u, %u queued", (unsigned) n, (unsigned) fronus::queue.size());
-          } else {
-            fronus::backoff_ms = fronus::backoff_ms ? std::min<uint32_t>(fronus::backoff_ms * 2, 300000) : 30000;
-            fronus::next_try_ms = millis() + fronus::backoff_ms;
-            if (code < 0) snprintf(msg, sizeof(msg), "Failed: no response, retry in %us", (unsigned) (fronus::backoff_ms / 1000));
-            else snprintf(msg, sizeof(msg), "Failed: HTTP %d, retry in %us", code, (unsigned) (fronus::backoff_ms / 1000));
-            ESP_LOGW("upload", "%s", msg);
-          }
-          id(t_upload).publish_state(msg);
+          std::string body = fronus::build_batch(meta, 20, n);
+          fronus::start_upload(url, id(backend_token).state, std::move(body), n);

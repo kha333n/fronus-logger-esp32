@@ -74,6 +74,9 @@ Notes:
    Later updates can go over Wi-Fi: `esphome run fronus-logger.yaml --device fronus-inverter.local`.
 4. Open `http://fronus-inverter.local` and log in with `web_username` / `web_password`.
 
+The log shows only warnings and errors. Switch on **Debug logs** on the web page to see
+every reading and upload; it stays as set across restarts.
+
 If downloading the build tools from GitHub is slow, prefix the build command
 with `IDF_GITHUB_ASSETS=dl.espressif.com/github_assets` to fetch them from
 Espressif's mirror.

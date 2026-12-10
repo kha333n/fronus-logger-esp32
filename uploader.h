@@ -5,6 +5,14 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+
+#include "esp_http_client.h"
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+#include "esp_crt_bundle.h"
+#endif
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -186,6 +194,98 @@ inline std::string build_batch(const std::string &meta, size_t max_n, size_t &n_
   out += "]}";
   n_out = n;
   return out;
+}
+
+// --- Background upload --------------------------------------------------
+//
+// The HTTPS request runs in its own FreeRTOS task on core 0, so the main loop
+// (inverter polling, web page) never waits for the network. The connection is
+// kept open between requests, so after the first one there is no TLS
+// handshake. The main loop starts a job and later collects the result; only
+// the main loop touches the queue and ESPHome entities.
+
+struct Upload {
+  TaskHandle_t task{nullptr};
+  std::atomic<bool> busy{false};
+  std::atomic<bool> done{false};
+  std::string url, token, body;
+  size_t count{0};
+  int status{0};
+  std::string reply;
+  esp_http_client_handle_t client{nullptr};
+  std::string client_url;
+};
+
+inline Upload upload;
+
+inline esp_err_t on_http_event(esp_http_client_event_t *e) {
+  if (e->event_id == HTTP_EVENT_ON_DATA && upload.reply.size() < 4096)
+    upload.reply.append(static_cast<const char *>(e->data), e->data_len);
+  return ESP_OK;
+}
+
+inline void upload_task(void *) {
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    Upload &u = upload;
+    u.reply.clear();
+    if (u.client != nullptr && u.client_url != u.url) {
+      esp_http_client_cleanup(u.client);
+      u.client = nullptr;
+    }
+    if (u.client == nullptr) {
+      esp_http_client_config_t cfg = {};
+      cfg.url = u.url.c_str();
+      cfg.method = HTTP_METHOD_POST;
+      cfg.timeout_ms = 10000;
+      cfg.event_handler = on_http_event;
+      cfg.keep_alive_enable = true;
+      cfg.buffer_size = 1024;
+      cfg.buffer_size_tx = 1024;
+#if CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+      cfg.crt_bundle_attach = esp_crt_bundle_attach;
+#endif
+      u.client = esp_http_client_init(&cfg);
+      u.client_url = u.url;
+    }
+    int status = -1;
+    if (u.client != nullptr) {
+      esp_http_client_set_method(u.client, HTTP_METHOD_POST);
+      esp_http_client_set_header(u.client, "Content-Type", "application/json");
+      esp_http_client_set_header(u.client, "Accept", "application/json");
+      if (!u.token.empty()) {
+        const std::string auth = "Bearer " + u.token;
+        esp_http_client_set_header(u.client, "Authorization", auth.c_str());
+      } else {
+        esp_http_client_delete_header(u.client, "Authorization");
+      }
+      esp_http_client_set_post_field(u.client, u.body.c_str(), u.body.size());
+      if (esp_http_client_perform(u.client) == ESP_OK) {
+        status = esp_http_client_get_status_code(u.client);
+      } else {
+        esp_http_client_cleanup(u.client);   // start fresh next time
+        u.client = nullptr;
+      }
+    }
+    u.status = status;
+    u.busy = false;
+    u.done = true;
+  }
+}
+
+/** Starts sending `body` in the background. False if a send is still running. */
+inline bool start_upload(const std::string &url, const std::string &token, std::string body, size_t count) {
+  if (upload.busy || upload.done) return false;
+  if (upload.task == nullptr)
+    xTaskCreatePinnedToCore(upload_task, "fronus_upload", 10240, nullptr, 1, &upload.task, 0);
+  if (upload.task == nullptr) return false;
+  upload.url = url;
+  upload.token = token;
+  upload.body = std::move(body);
+  upload.count = count;
+  upload.busy = true;
+  xTaskNotifyGive(upload.task);
+  return true;
 }
 
 }  // namespace fronus
