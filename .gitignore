@@ -1,0 +1,5 @@
+# Gitignore settings for ESPHome
+/.esphome/
+/secrets.yaml
+# local build notes and the old guide page
+/page/

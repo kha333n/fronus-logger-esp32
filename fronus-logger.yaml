@@ -1,0 +1,370 @@
+# ── Fronus / Voltronic inverter logger for ESP32 (ESPHome) ─────────────
+# Reads the inverter over its RS232 "WIFI" port (Voltronic PI30, 2400 baud),
+# shows live values on the ESP32's own web page, and sends one reading every
+# 10 seconds to your backend in batches. While the backend or internet is down,
+# readings wait in RAM (720 slots, thinned evenly so a 12-hour outage is still
+# covered at 10-80 s spacing) and are sent when it comes back.
+#
+# Also offers a grid (utility) on/off control with min/max battery %. It only
+# drives ${grid_relay_pin}: nothing happens to the grid until a relay and
+# contactor are wired to that pin.
+#
+# Backend API: see docs/API.md. Wiring: see README.md.
+
+substitutions:
+  device_name: fronus-inverter
+  friendly_name: Fronus Inverter
+  fw_version: "0.1.0"
+  timezone: Asia/Karachi
+  grid_relay_pin: GPIO25    # relay ON = grid cut. Wire the contactor so an
+                            # unpowered relay leaves the grid connected.
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  project:
+    name: "fronus-logger.esp32"
+    version: ${fw_version}
+  includes:
+    - uploader.h
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+wifi:
+  id: wifi_id
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:                        # setup hotspot if Wi-Fi can't connect
+    ssid: "Fronus-Logger-Setup"
+    password: !secret ap_password
+
+captive_portal:
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:                  # http://fronus-inverter.local
+  port: 80
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password
+
+time:
+  - platform: sntp
+    id: sntp_time
+    timezone: ${timezone}
+
+http_request:
+  id: http_client
+  timeout: 8s
+  useragent: fronus-logger/${fw_version}
+
+# Inverter link: MAX3232 header RXD (its output) -> G16, header TXD (its input) <- G17.
+uart:
+  - id: uart_inverter
+    rx_pin: GPIO16
+    tx_pin: GPIO17
+    baud_rate: 2400
+
+pipsolar:
+  - id: inverter0
+    uart_id: uart_inverter
+
+globals:
+  - id: last_data_ms         # millis() of the last good QPIGS reply
+    type: uint32_t
+    initial_value: "0"
+
+# ── Live readings (QPIGS) and settings (QPIRI) ──────────────────────────
+sensor:
+  - platform: pipsolar
+    pipsolar_id: inverter0
+    grid_voltage: { id: s_grid_v, name: "Grid voltage" }
+    grid_frequency: { id: s_grid_hz, name: "Grid frequency" }
+    ac_output_voltage: { id: s_out_v, name: "Output voltage" }
+    ac_output_frequency: { id: s_out_hz, name: "Output frequency" }
+    ac_output_apparent_power: { id: s_load_va, name: "Load apparent power" }
+    ac_output_active_power: { id: s_load_w, name: "Load power" }
+    output_load_percent: { id: s_load_pct, name: "Load percent" }
+    bus_voltage: { id: s_bus_v, name: "Bus voltage" }
+    battery_voltage:
+      id: s_batt_v
+      name: "Battery voltage"
+      on_value:
+        - lambda: id(last_data_ms) = millis();
+    battery_charging_current: { id: s_batt_chg_a, name: "Battery charging current" }
+    battery_discharge_current: { id: s_batt_dis_a, name: "Battery discharge current" }
+    battery_capacity_percent: { id: s_soc, name: "Battery" }
+    inverter_heat_sink_temperature: { id: s_temp, name: "Heatsink temperature" }
+    pv_input_voltage: { id: s_pv_v, name: "PV voltage" }
+    pv_input_current_for_battery: { id: s_pv_a, name: "PV current" }
+    pv_charging_power: { id: s_pv_w, name: "PV power" }
+    output_source_priority: { id: s_out_prio, name: "Output source priority" }
+    charger_source_priority: { id: s_chg_prio, name: "Charger source priority" }
+    current_max_charging_current: { id: s_max_chg_a, name: "Max charging current" }
+    current_max_ac_charging_current: { id: s_max_ac_chg_a, name: "Max grid charging current" }
+    battery_bulk_voltage: { id: s_bulk_v, name: "Battery bulk voltage" }
+    battery_float_voltage: { id: s_float_v, name: "Battery float voltage" }
+    battery_under_voltage: { id: s_cutoff_v, name: "Battery cut-off voltage" }
+
+  - platform: wifi_signal
+    name: "Wi-Fi signal"
+    update_interval: 60s
+    entity_category: diagnostic
+
+  - platform: template
+    name: "Queued readings"
+    lambda: return fronus::queue.size();
+    accuracy_decimals: 0
+    update_interval: 30s
+    entity_category: diagnostic
+
+  - platform: template
+    name: "Free memory"
+    lambda: return esp_get_free_heap_size() / 1024.0f;
+    unit_of_measurement: kB
+    accuracy_decimals: 0
+    update_interval: 60s
+    entity_category: diagnostic
+
+binary_sensor:
+  - platform: pipsolar
+    pipsolar_id: inverter0
+    load_status: { id: b_load_on, name: "Load on" }
+    charging_status: { id: b_charging, name: "Charging" }
+    scc_charging_status: { id: b_scc, name: "Solar charging" }
+    ac_charging_status: { id: b_ac, name: "Grid charging" }
+    warnings_present: { id: b_warning, name: "Warning active" }
+    faults_present: { id: b_fault, name: "Fault active" }
+    warning_battery_low_alarm: { id: b_batt_low, name: "Battery low" }
+    warning_line_fail: { id: b_grid_lost, name: "Grid lost" }
+
+  - platform: template
+    id: b_grid_connected
+    name: "Grid relay: grid connected"
+    lambda: return !id(grid_cut_relay).state;
+
+text_sensor:
+  - platform: pipsolar
+    pipsolar_id: inverter0
+    device_mode: { id: t_mode, name: "Mode" }
+    last_qmn: { id: t_model, internal: true }
+    last_qpiws: { id: t_qpiws, internal: true }
+
+  - platform: template
+    id: t_upload
+    name: "Upload status"
+    entity_category: diagnostic
+
+  - platform: template
+    name: "Grid relay: what it does"
+    update_interval: 60s
+    lambda: |-
+      return {"Switches this ESP32's relay output (${grid_relay_pin}) for an external grid contactor. It never changes the inverter's own mode or settings. Nothing is switched until a relay is wired."};
+
+# ── Grid relay control ──────────────────────────────────────────────────
+# This drives the ESP32's own relay output only. It does not send anything
+# to the inverter and does not change the inverter's mode or settings.
+select:
+  - platform: template
+    id: grid_mode
+    name: "Grid relay mode"
+    options:                 # index 0, 1, 2 are used in the logic below
+      - "Auto (battery %)"
+      - "Grid on"
+      - "Grid off"
+    initial_option: "Grid on"
+    optimistic: true
+    restore_value: true
+
+number:
+  - platform: template
+    id: grid_on_soc
+    name: "Grid relay: on at battery % (min)"
+    min_value: 5
+    max_value: 95
+    step: 1
+    initial_value: 30
+    unit_of_measurement: "%"
+    mode: box
+    optimistic: true
+    restore_value: true
+
+  - platform: template
+    id: grid_off_soc
+    name: "Grid relay: off at battery % (max)"
+    min_value: 10
+    max_value: 100
+    step: 1
+    initial_value: 80
+    unit_of_measurement: "%"
+    mode: box
+    optimistic: true
+    restore_value: true
+
+switch:
+  - platform: gpio
+    id: grid_cut_relay
+    pin: ${grid_relay_pin}
+    restore_mode: ALWAYS_OFF   # after any reboot the grid stays connected
+    internal: true
+
+# ── Backend settings (editable on the web page, kept across reboots) ────
+text:
+  - platform: template
+    id: backend_url
+    name: "Backend URL"
+    mode: text
+    max_length: 200
+    initial_value: !secret backend_url
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    id: backend_token
+    name: "Backend token"
+    mode: password
+    max_length: 120
+    initial_value: !secret backend_token
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+interval:
+  # Grid control. Safe default: whenever anything is doubtful, the grid stays on.
+  - interval: 10s
+    then:
+      - lambda: |-
+          const bool cut_now = id(grid_cut_relay).state;
+          const auto mode = id(grid_mode).active_index();
+          const size_t m = mode.has_value() ? *mode : 1;
+          const float soc = id(s_soc).state;
+          const float lo = id(grid_on_soc).state;
+          const float hi = id(grid_off_soc).state;
+          const bool fresh = id(last_data_ms) != 0 && millis() - id(last_data_ms) < 120000;
+          const bool trouble = id(b_fault).state || id(b_batt_low).state;
+          bool cut = false;
+          const char *why = "";
+          if (m == 1) {
+            cut = false; why = "mode Grid on";
+          } else if (!fresh || std::isnan(soc)) {
+            cut = false; why = "no inverter data";
+          } else if (trouble) {
+            cut = false; why = "inverter fault or battery low";
+          } else if (m == 2) {
+            cut = true; why = "mode Grid off";
+          } else if (hi <= lo) {
+            cut = false; why = "max must be above min";
+          } else if (soc <= lo) {
+            cut = false; why = "battery at or below min";
+          } else if (soc >= hi) {
+            cut = true; why = "battery at or above max";
+          } else {
+            cut = cut_now; why = "between min and max";
+          }
+          if (cut != cut_now) {
+            ESP_LOGI("grid", "Grid relay: grid %s (%s, battery %.0f%%)", cut ? "OFF" : "ON", why, soc);
+            if (cut) id(grid_cut_relay).turn_on(); else id(grid_cut_relay).turn_off();
+          }
+
+  # One reading every 10 s into the queue.
+  - interval: 10s
+    then:
+      - lambda: |-
+          auto now = id(sntp_time).now();
+          if (!now.is_valid()) return;                       // clock not set yet
+          if (id(last_data_ms) == 0 || millis() - id(last_data_ms) > 120000) return;  // inverter silent
+          const float vals[fronus::NUM_FIELDS] = {
+            id(s_grid_v).state, id(s_grid_hz).state, id(s_out_v).state, id(s_out_hz).state,
+            id(s_load_va).state, id(s_load_w).state, id(s_load_pct).state, id(s_bus_v).state,
+            id(s_batt_v).state, id(s_batt_chg_a).state, id(s_batt_dis_a).state, id(s_soc).state,
+            id(s_temp).state, id(s_pv_v).state, id(s_pv_a).state, id(s_pv_w).state,
+          };
+          const bool flags[fronus::NUM_FLAGS] = {
+            id(b_load_on).state, id(b_charging).state, id(b_scc).state, id(b_ac).state,
+            id(b_warning).state, id(b_fault).state, !id(grid_cut_relay).state,
+          };
+          fronus::Sample s{};
+          s.ts = now.timestamp;
+          for (size_t i = 0; i < fronus::NUM_FIELDS; i++) s.v[i] = fronus::enc(vals[i], fronus::FIELDS[i].scale);
+          for (size_t b = 0; b < fronus::NUM_FLAGS; b++) s.flags |= (flags[b] ? 1 : 0) << b;
+          const std::string &mode = id(t_mode).state;
+          s.mode = mode.empty() ? 0 : mode[0];
+          fronus::queue.push(s);
+
+  # Send queued readings, up to 20 per request, backing off while it fails.
+  - interval: 15s
+    then:
+      - lambda: |-
+          const std::string url = id(backend_url).state;
+          if (url.empty()) {
+            if (id(t_upload).state != "Off: no backend URL")
+              id(t_upload).publish_state("Off: no backend URL");
+            return;
+          }
+          if (fronus::queue.size() == 0 || !id(wifi_id).is_connected()) return;
+          if (static_cast<int32_t>(millis() - fronus::next_try_ms) < 0) return;
+
+          std::string model = id(t_model).state;
+          if (!model.empty() && model[0] == '(') model.erase(0, 1);
+          std::string qpiws = id(t_qpiws).state;
+          if (!qpiws.empty() && qpiws[0] == '(') qpiws.erase(0, 1);
+          const auto mode = id(grid_mode).active_index();
+
+          std::string meta;
+          fronus::add_str(meta, "device", "${device_name}");
+          meta += ',';  fronus::add_str(meta, "fw", "${fw_version}");
+          meta += ',';  fronus::add_str(meta, "model", model);
+          meta += ",\"sent_at\":" + std::to_string(id(sntp_time).now().timestamp);
+          meta += ",\"queued\":" + std::to_string(fronus::queue.size());
+          meta += ",\"thinned\":" + std::to_string(fronus::queue.thinned());
+          meta += ',';  fronus::add_str(meta, "warnings_raw", qpiws);
+          meta += ",\"settings\":{";
+          fronus::add_num(meta, "output_priority", id(s_out_prio).state, 0);
+          meta += ',';  fronus::add_num(meta, "charger_priority", id(s_chg_prio).state, 0);
+          meta += ',';  fronus::add_num(meta, "max_charge_a", id(s_max_chg_a).state, 0);
+          meta += ',';  fronus::add_num(meta, "max_ac_charge_a", id(s_max_ac_chg_a).state, 0);
+          meta += ',';  fronus::add_num(meta, "bulk_v", id(s_bulk_v).state, 1);
+          meta += ',';  fronus::add_num(meta, "float_v", id(s_float_v).state, 1);
+          meta += ',';  fronus::add_num(meta, "cutoff_v", id(s_cutoff_v).state, 1);
+          meta += ',';  fronus::add_str(meta, "grid_mode", mode.has_value() && *mode == 0 ? "auto" : (mode.has_value() && *mode == 2 ? "off" : "on"));
+          meta += ',';  fronus::add_num(meta, "grid_on_soc", id(grid_on_soc).state, 0);
+          meta += ',';  fronus::add_num(meta, "grid_off_soc", id(grid_off_soc).state, 0);
+          meta += '}';
+
+          size_t n = 0;
+          const std::string body = fronus::build_batch(meta, 20, n);
+          std::vector<http_request::Header> headers = {
+            {"Content-Type", "application/json"},
+            {"Accept", "application/json"},
+          };
+          const std::string token = id(backend_token).state;
+          if (!token.empty()) headers.push_back({"Authorization", "Bearer " + token});
+
+          auto resp = id(http_client).post(url, body, headers);
+          const int code = resp ? resp->status_code : -1;
+          if (resp) resp->end();
+
+          char msg[80];
+          if (code >= 200 && code < 300) {
+            fronus::queue.pop(n);
+            fronus::backoff_ms = 0;
+            fronus::next_try_ms = millis();
+            snprintf(msg, sizeof(msg), "OK: sent %u, %u queued", (unsigned) n, (unsigned) fronus::queue.size());
+          } else {
+            fronus::backoff_ms = fronus::backoff_ms ? std::min<uint32_t>(fronus::backoff_ms * 2, 300000) : 30000;
+            fronus::next_try_ms = millis() + fronus::backoff_ms;
+            if (code < 0) snprintf(msg, sizeof(msg), "Failed: no response, retry in %us", (unsigned) (fronus::backoff_ms / 1000));
+            else snprintf(msg, sizeof(msg), "Failed: HTTP %d, retry in %us", code, (unsigned) (fronus::backoff_ms / 1000));
+            ESP_LOGW("upload", "%s", msg);
+          }
+          id(t_upload).publish_state(msg);
