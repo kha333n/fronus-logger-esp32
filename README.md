@@ -7,6 +7,10 @@ hybrid inverter, in place of the vendor's Wi-Fi dongle. It:
 - shows the live values on its own web page;
 - sends a reading every 10 seconds to **your own backend** over HTTP(S), and
   queues readings while the backend or internet is down;
+- takes **settings from the backend** (grid relay mode and limits, inverter
+  output and charger priority), so an app can change them remotely;
+- reports its home-network address, so an app on the same Wi-Fi can read it
+  directly;
 - offers an optional **grid relay** output that can disconnect the inverter's
   grid input by battery %, through a contactor you wire yourself.
 

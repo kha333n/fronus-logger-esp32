@@ -14,8 +14,8 @@ Authorization: Bearer <Backend token>    (left out when the token is empty)
 ```
 
 The device samples every 10 seconds and sends up to 20 readings per request,
-oldest first. With a working backend that means a request every 15 seconds
-carrying one or two readings; after an outage it drains the backlog 20 at a
+oldest first, every 10 seconds, so the backend is never more than about 20
+seconds behind the inverter. After an outage it drains the backlog 20 at a
 time.
 
 ### Body
@@ -23,7 +23,7 @@ time.
 ```json
 {
   "device": "fronus-inverter",
-  "fw": "0.1.0",
+  "fw": "0.2.0",
   "model": "VMII-NXPW5KW",
   "sent_at": 1796923571,
   "queued": 2,
@@ -40,6 +40,11 @@ time.
     "grid_mode": "on",
     "grid_on_soc": 30,
     "grid_off_soc": 80
+  },
+  "settings_rev": 3,
+  "network": {
+    "ip": "192.168.1.50", "ssid": "HomeWiFi", "bssid": "AA:BB:CC:DD:EE:FF",
+    "port": 80, "username": "admin", "password": "..."
   },
   "readings": [
     {
@@ -72,6 +77,8 @@ time.
 | `thinned` | Readings dropped since boot because the queue was full (see below). |
 | `warnings_raw` | Latest `QPIWS` warning bits, as sent by the inverter. |
 | `settings` | Inverter settings from `QPIRI`, plus the grid relay settings. |
+| `settings_rev` | Last settings revision received from the backend (see Remote settings). |
+| `network` | The logger's address on its home network and its web page login, so an app on the same Wi-Fi can read it directly (ESPHome web API, `/events` for live values, digest auth). Only send this to a backend you trust. |
 
 `settings.output_priority`: 0 = utility first, 1 = solar first, 2 = SBU.
 `settings.charger_priority`: 0 = utility first, 1 = solar first,
@@ -100,11 +107,31 @@ Any value can be `null` if the inverter did not report it.
 ## Response
 
 - Any **2xx** status means "stored". The device then deletes those readings.
+- The body may carry new settings (see below); anything else in it is ignored.
 - Anything else, or no response within 8 seconds, means "try again". The
   device keeps the readings and retries after 30 s, doubling the wait up to
   5 minutes while it keeps failing.
 
-The response body is ignored.
+## Remote settings
+
+To change settings from your app, reply to an upload with a higher revision:
+
+```json
+{"settings_rev": 4, "settings": {"grid_mode": "auto", "grid_on_soc": 25, "grid_off_soc": 70,
+                                 "output_priority": 2, "charger_priority": 2}}
+```
+
+The device applies the settings once, remembers the revision across restarts,
+and reports it as `settings_rev` from then on. Every key is optional.
+
+| Key | Values | Applied to |
+|---|---|---|
+| `grid_mode` | `auto`, `on`, `off` | Grid relay output |
+| `grid_on_soc`, `grid_off_soc` | 5–95, 10–100 (%) | Grid relay output |
+| `output_priority` | 0 utility first, 1 solar first, 2 SBU | Inverter (only sent if different) |
+| `charger_priority` | 0 utility, 1 solar, 2 solar + utility, 3 solar only | Inverter (only sent if different) |
+
+Inverter settings are stored in the inverter's EEPROM, so change them rarely.
 
 ## Duplicates
 

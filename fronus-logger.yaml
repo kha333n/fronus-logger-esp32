@@ -14,8 +14,10 @@
 substitutions:
   device_name: fronus-inverter
   friendly_name: Fronus Inverter
-  fw_version: "0.1.0"
+  fw_version: "0.2.0"
   timezone: Asia/Karachi
+  web_user: !secret web_username
+  web_pass: !secret web_password
   grid_relay_pin: GPIO25    # relay ON = grid cut. Wire the contactor so an
                             # unpowered relay leaves the grid connected.
 
@@ -54,8 +56,8 @@ web_server:                  # http://fronus-inverter.local
   port: 80
   auth:
     type: digest
-    username: !secret web_username
-    password: !secret web_password
+    username: ${web_user}
+    password: ${web_pass}
 
 time:
   - platform: sntp
@@ -82,6 +84,10 @@ globals:
   - id: last_data_ms         # millis() of the last good QPIGS reply
     type: uint32_t
     initial_value: "0"
+  - id: settings_rev         # last settings revision received from the backend
+    type: uint32_t
+    initial_value: "0"
+    restore_value: true
 
 # ── Live readings (QPIGS) and settings (QPIRI) ──────────────────────────
 sensor:
@@ -153,6 +159,11 @@ binary_sensor:
     lambda: return !id(grid_cut_relay).state;
 
 text_sensor:
+  - platform: wifi_info      # reported to the backend so the app can talk to this logger directly at home
+    ip_address: { id: t_ip, internal: true }
+    ssid: { id: t_ssid, internal: true }
+    bssid: { id: t_bssid, internal: true }
+
   - platform: pipsolar
     pipsolar_id: inverter0
     device_mode: { id: t_mode, name: "Mode" }
@@ -209,6 +220,17 @@ number:
     mode: box
     optimistic: true
     restore_value: true
+
+# Inverter priorities the backend may change (written to the inverter only when different).
+output:
+  - platform: pipsolar
+    pipsolar_id: inverter0
+    output_source_priority:
+      id: out_prio_cmd
+      possible_values: [0, 1, 2]       # 0 utility first, 1 solar first, 2 SBU
+    charger_source_priority:
+      id: chg_prio_cmd
+      possible_values: [0, 1, 2, 3]    # 0 utility, 1 solar, 2 solar + utility, 3 solar only
 
 switch:
   - platform: gpio
@@ -302,7 +324,8 @@ interval:
           fronus::queue.push(s);
 
   # Send queued readings, up to 20 per request, backing off while it fails.
-  - interval: 15s
+  # Every 10 s, so the backend is never more than ~20 s behind the inverter.
+  - interval: 10s
     then:
       - lambda: |-
           const std::string url = id(backend_url).state;
@@ -340,6 +363,15 @@ interval:
           meta += ',';  fronus::add_num(meta, "grid_on_soc", id(grid_on_soc).state, 0);
           meta += ',';  fronus::add_num(meta, "grid_off_soc", id(grid_off_soc).state, 0);
           meta += '}';
+          meta += ",\"settings_rev\":" + std::to_string(id(settings_rev));
+          meta += ",\"network\":{";
+          fronus::add_str(meta, "ip", id(t_ip).state);
+          meta += ',';  fronus::add_str(meta, "ssid", id(t_ssid).state);
+          meta += ',';  fronus::add_str(meta, "bssid", id(t_bssid).state);
+          meta += ",\"port\":80";
+          meta += ',';  fronus::add_str(meta, "username", "${web_user}");
+          meta += ',';  fronus::add_str(meta, "password", "${web_pass}");
+          meta += '}';
 
           size_t n = 0;
           const std::string body = fronus::build_batch(meta, 20, n);
@@ -352,7 +384,45 @@ interval:
 
           auto resp = id(http_client).post(url, body, headers);
           const int code = resp ? resp->status_code : -1;
+          std::string reply;
+          if (resp && code >= 200 && code < 300) {
+            uint8_t buf[256];
+            for (int i = 0; i < 16 && reply.size() < 3072; i++) {
+              const int r = resp->read(buf, sizeof(buf));
+              if (r <= 0) break;
+              reply.append(reinterpret_cast<const char *>(buf), r);
+            }
+          }
           if (resp) resp->end();
+
+          // Settings changed in the app come back in the reply; apply them once.
+          if (!reply.empty()) {
+            json::parse_json(reply, [&](JsonObject root) -> bool {
+              if (!root["settings_rev"].is<uint32_t>() || !root["settings"].is<JsonObject>()) return true;
+              const uint32_t rev = root["settings_rev"].as<uint32_t>();
+              if (rev <= id(settings_rev)) return true;
+              JsonObject s = root["settings"].as<JsonObject>();
+              if (s["grid_mode"].is<const char *>()) {
+                const std::string gm = s["grid_mode"].as<std::string>();
+                const int idx = gm == "auto" ? 0 : (gm == "off" ? 2 : 1);
+                auto call = id(grid_mode).make_call(); call.set_index(idx); call.perform();
+              }
+              if (s["grid_on_soc"].is<float>()) { auto c = id(grid_on_soc).make_call(); c.set_value(s["grid_on_soc"].as<float>()); c.perform(); }
+              if (s["grid_off_soc"].is<float>()) { auto c = id(grid_off_soc).make_call(); c.set_value(s["grid_off_soc"].as<float>()); c.perform(); }
+              // Inverter settings: only send a command when the value really differs (saves its EEPROM).
+              if (s["output_priority"].is<int>()) {
+                const int v = s["output_priority"].as<int>();
+                if (v >= 0 && v <= 2 && (std::isnan(id(s_out_prio).state) || (int) id(s_out_prio).state != v)) id(out_prio_cmd).set_value(v);
+              }
+              if (s["charger_priority"].is<int>()) {
+                const int v = s["charger_priority"].as<int>();
+                if (v >= 0 && v <= 3 && (std::isnan(id(s_chg_prio).state) || (int) id(s_chg_prio).state != v)) id(chg_prio_cmd).set_value(v);
+              }
+              id(settings_rev) = rev;
+              ESP_LOGI("settings", "Applied settings revision %u from the backend", (unsigned) rev);
+              return true;
+            });
+          }
 
           char msg[80];
           if (code >= 200 && code < 300) {
