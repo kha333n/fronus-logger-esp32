@@ -22,6 +22,9 @@ same way.
 Part of a larger project: a Laravel backend and an Android app will follow in
 their own repositories.
 
+**Printable guide (PDF):** [docs/Fronus-Logger-Guide.pdf](docs/Fronus-Logger-Guide.pdf): parts, safety,
+wiring diagram, ESP32 pin map, desk test, flashing and troubleshooting. Source: `docs/guide/guide.html`.
+
 ## Parts
 
 | Part | Notes |

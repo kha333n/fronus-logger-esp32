@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fronus logger: build and setup guide</title>
+<style>
+@page { size: A4; margin: 14mm 14mm 16mm; }
+* { box-sizing: border-box; }
+body { font: 10.5pt/1.5 "Inter", "Segoe UI", system-ui, sans-serif; color: #141821; margin: 0; }
+h1 { font-size: 24pt; margin: 0 0 4pt; letter-spacing: -0.02em; }
+h2 { font-size: 14pt; margin: 18pt 0 6pt; padding-top: 4pt; border-top: 2px solid #1f4fd6; }
+h3 { font-size: 11pt; margin: 10pt 0 4pt; }
+p, li { margin: 0 0 5pt; }
+.lead { font-size: 11.5pt; color: #3a4252; margin-bottom: 10pt; }
+table { border-collapse: collapse; width: 100%; margin: 4pt 0 8pt; }
+th, td { border-bottom: 1px solid #d8dde8; padding: 4pt 6pt; text-align: left; vertical-align: top; }
+th { font-size: 9pt; color: #5b6476; font-weight: 600; }
+code { font: 9.5pt ui-monospace, Menlo, monospace; background: #eef1f7; padding: 0 3pt; border-radius: 3pt; }
+pre { font: 9pt ui-monospace, Menlo, monospace; background: #eef1f7; padding: 6pt 8pt; border-radius: 5pt; white-space: pre-wrap; }
+.note { background: #fff5e0; border: 1px solid #f0c674; border-radius: 6pt; padding: 6pt 9pt; margin: 6pt 0; }
+.danger { background: #fdecea; border: 1px solid #e8a49c; border-radius: 6pt; padding: 6pt 9pt; margin: 6pt 0; }
+.sw { display: inline-block; width: 18pt; height: 6pt; border-radius: 3pt; vertical-align: middle; margin-right: 4pt; border: 1px solid #0003; }
+figure { margin: 6pt 0 8pt; break-inside: avoid; }
+figcaption { font-size: 9pt; color: #5b6476; }
+svg text { font: 12px "Inter", system-ui, sans-serif; }
+.harness .lbl { font-size: 11px; fill: #3a4252; }
+.harness .b { font-weight: 600; font-size: 13px; }
+.harness .s { fill: #5b6476; font-size: 11px; }
+.board .silk { fill: #e9edf5; font-weight: 600; font-size: 11px; }
+.board .call { fill: #1f4fd6; font-weight: 700; font-size: 12px; }
+.board .warn { fill: #c4281c; font-weight: 700; font-size: 12px; }
+.page-break { break-before: page; }
+ol.steps li { margin-bottom: 6pt; }
+.small { font-size: 9pt; color: #5b6476; }
+</style>
+</head>
+<body>
+
+<h1>Fronus logger: build and setup guide</h1>
+<p class="lead">An ESP32 logger for the RS232 "WIFI" port of a Fronus ECO (Voltronic VM II type) hybrid inverter, replacing the vendor's Wi-Fi dongle. It reads the inverter every few seconds, shows live values on its own web page, and sends readings to your own server. Firmware: <code>fronus-logger.yaml</code> in this repository.</p>
+
+<h2>1. Parts</h2>
+<table>
+<tr><th>Part</th><th>Notes</th></tr>
+<tr><td>ESP32 DevKit (ESP32-WROOM-32, 30 or 38 pin)</td><td>With a USB-serial chip (CP2102 or CH340) and a micro-USB or USB-C socket.</td></tr>
+<tr><td>MAX3232 module with a female DB9</td><td>Converts the inverter's ±12 V RS232 to 3.3 V logic. Must run on 3.3 V.</td></tr>
+<tr><td>12 V → 5 V USB buck module</td><td>Powers the ESP32 from the port's 12 V pin. A phone charger works too.</td></tr>
+<tr><td>LAN cable</td><td>Cut off one plug; the cut end gets soldered. Keep the plug end.</td></tr>
+<tr><td>A USB <em>data</em> cable</td><td>For the first flash. Many cables are charge-only and the laptop then sees nothing.</td></tr>
+<tr><td>Multimeter (or a 12 V tester)</td><td>To confirm the pins before connecting anything.</td></tr>
+</table>
+
+<h2>2. Safety</h2>
+<div class="danger">
+<p><b>Unplug the cable from the inverter before soldering or moving any wire.</b></p>
+<p>Inverter wires go only to the MAX3232's DB9 and the buck module's input, never to the MAX3232's 4-pin header or to the ESP32. The DB9 side tolerates ±25 V; the header side is 3.3 V logic and 12 V there destroys it.</p>
+<p>Never plug the inverter end of the cable into a computer or router LAN port: pin 4 carries 12 V.</p>
+<p>Insulate every unused core separately. The 12 V core must never touch ground.</p>
+</div>
+
+<h2>3. The inverter's RJ45 port</h2>
+<p>Hold the plug with the gold contacts facing you and the clip behind: pin 1 is on the left. Colours depend on how the cable was made; identify wires by their position in the plug. Most patch cables are T568B:</p>
+<table>
+<tr><th>Pin</th><th>T568B colour</th><th>Signal</th><th>Check with a meter (against pin 8)</th></tr>
+<tr><td>1</td><td><span class="sw" style="background:repeating-linear-gradient(90deg,#fff 0 4px,#f07a1a 4px 8px)"></span>white-orange</td><td>Inverter transmit</td><td>−5 to −10 V when idle</td></tr>
+<tr><td>2</td><td><span class="sw" style="background:#f07a1a"></span>orange</td><td>Inverter receive</td><td>about 0 V</td></tr>
+<tr><td>4</td><td><span class="sw" style="background:#2f6fe8"></span>blue</td><td>+12 V supply</td><td>about +12 V</td></tr>
+<tr><td>8</td><td><span class="sw" style="background:#7b4a22"></span>brown</td><td>Ground</td><td>0 V (reference)</td></tr>
+<tr><td>3, 5, 6, 7</td><td>others</td><td>not used</td><td>insulate each one</td></tr>
+</table>
+<p class="small">No multimeter? A cheap 12 V car-battery LED tester works: black on pin 8 and red on pin 4 shows "full"; red on pin 8 and black on pin 1 just blinks (a negative data line).</p>
+
+<h2>4. Wiring</h2>
+<figure>
+<svg class="harness" viewBox="0 0 1024 520" width="100%" role="img" aria-label="Wiring diagram">
+  <text class="b" x="24" y="52">LAN cable, cut end (T568B)</text>
+  <text class="s" x="24" y="72">plug end goes in the inverter's WIFI port</text>
+  <text x="24" y="115">pin 1 · white-orange</text>
+  <text x="24" y="165">pin 2 · orange</text>
+  <text x="24" y="215">pin 8 · brown</text>
+  <text class="s" x="24" y="300">pins 3, 5, 6, 7: insulate</text>
+  <text x="24" y="415">pin 4 · blue</text>
+  <path d="M172 110H430" stroke="#2b3140" stroke-width="9" fill="none" stroke-linecap="round"/><path d="M172 110H430" stroke="#fff" stroke-width="6" fill="none"/><path d="M172 110H430" stroke="#f07a1a" stroke-width="6" stroke-dasharray="9 7" fill="none"/>
+  <path d="M172 160H430" stroke="#2b3140" stroke-width="9" fill="none" stroke-linecap="round"/><path d="M172 160H430" stroke="#f07a1a" stroke-width="6" fill="none"/>
+  <path d="M172 210H430M380 210V360H430" stroke="#2b3140" stroke-width="9" fill="none" stroke-linecap="round" stroke-linejoin="round"/><path d="M172 210H430M380 210V360H430" stroke="#7b4a22" stroke-width="6" fill="none" stroke-linejoin="round"/>
+  <circle cx="380" cy="210" r="7" fill="#7b4a22" stroke="#2b3140" stroke-width="2"/>
+  <path d="M172 410H430" stroke="#2b3140" stroke-width="9" fill="none" stroke-linecap="round"/><path d="M172 410H430" stroke="#2f6fe8" stroke-width="6" fill="none"/>
+  <text class="lbl" x="301" y="100" text-anchor="middle">data out of inverter</text>
+  <text class="lbl" x="301" y="150" text-anchor="middle">data into inverter</text>
+  <text class="lbl" x="276" y="200" text-anchor="middle">ground</text>
+  <text class="lbl" x="301" y="400" text-anchor="middle">+12 V</text>
+  <text class="b" x="430" y="62">MAX3232 module</text>
+  <rect x="430" y="74" width="220" height="188" rx="8" fill="#f3f6ff" stroke="#141821" stroke-width="1.5"/>
+  <line x1="540" y1="74" x2="540" y2="262" stroke="#8a93a6" stroke-dasharray="4 4"/>
+  <text x="442" y="115">DB9 2 · in</text><text x="442" y="165">DB9 3 · out</text><text x="442" y="215">DB9 5 · GND</text>
+  <text x="640" y="115" text-anchor="end">VCC</text><text x="640" y="150" text-anchor="end">RXD</text>
+  <text x="640" y="185" text-anchor="end">TXD</text><text x="640" y="220" text-anchor="end">GND</text>
+  <text class="s" x="485" y="252" text-anchor="middle">DB9 side ±12 V</text><text class="s" x="595" y="252" text-anchor="middle">header 3.3 V</text>
+  <path d="M650 110H800M650 145H800M650 180H800" stroke="#1f4fd6" stroke-width="3" fill="none"/><path d="M650 215H800" stroke="#141821" stroke-width="3" fill="none"/>
+  <text class="b" x="800" y="62">ESP32 board</text>
+  <rect x="800" y="74" width="200" height="320" rx="8" fill="#f3f6ff" stroke="#141821" stroke-width="1.5"/>
+  <text x="812" y="115">3V3</text><text x="812" y="150">GPIO16 (RX)</text><text x="812" y="185">GPIO17 (TX)</text><text x="812" y="220">GND</text>
+  <text x="812" y="300" class="s">GPIO25: grid relay</text><text x="812" y="316" class="s">(optional)</text>
+  <text class="s" x="900" y="382" text-anchor="middle">USB socket</text>
+  <rect x="885" y="394" width="30" height="10" rx="2" fill="#141821"/>
+  <text class="b" x="430" y="324">Buck: 12 V in, 5 V USB out</text>
+  <rect x="430" y="334" width="220" height="106" rx="8" fill="#f3f6ff" stroke="#141821" stroke-width="1.5"/>
+  <text x="442" y="365">IN−</text><text x="442" y="415">IN+</text><text x="622" y="391" text-anchor="end">USB out</text>
+  <rect x="632" y="372" width="18" height="28" rx="2" fill="#141821"/>
+  <path d="M650 386H720V478H900V404" stroke="#8a93a6" stroke-width="8" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+  <text class="s" x="810" y="504" text-anchor="middle">USB cable (power only)</text>
+</svg>
+<figcaption>Ground (pin 8) goes to both DB9 pin 5 and the buck's IN−. Header labels and DB9 pins differ between MAX3232 modules: see the notes below.</figcaption>
+</figure>
+
+<table>
+<tr><th>From</th><th>To</th></tr>
+<tr><td>RJ45 pin 1 (inverter transmit)</td><td>MAX3232 DB9 pin 2 *</td></tr>
+<tr><td>RJ45 pin 2 (inverter receive)</td><td>MAX3232 DB9 pin 3 *</td></tr>
+<tr><td>RJ45 pin 8 (ground)</td><td>MAX3232 DB9 pin 5 and buck IN−</td></tr>
+<tr><td>RJ45 pin 4 (+12 V)</td><td>buck IN+</td></tr>
+<tr><td>MAX3232 VCC</td><td>ESP32 3V3 (not 5V/V5)</td></tr>
+<tr><td>MAX3232 RXD (its output)</td><td>ESP32 GPIO16</td></tr>
+<tr><td>MAX3232 TXD (its input)</td><td>ESP32 GPIO17</td></tr>
+<tr><td>MAX3232 GND</td><td>ESP32 GND</td></tr>
+<tr><td>Buck USB out</td><td>ESP32 USB socket</td></tr>
+</table>
+<p class="small">* Works on the tested module. If the inverter never answers, swap the two data wires at the DB9; it cannot damage anything. On the DB9's solder tails, the middle pin of the row of five is pin 3, and pin 5 is the end joined to the module's ground. From the front of a female DB9 with the wide row on top, the pins read 5 4 3 2 1.</p>
+
+<h3>Where the four pins are on a 38-pin ESP32 board</h3>
+<figure>
+<svg class="board" viewBox="0 0 960 262" width="100%" role="img" aria-label="ESP32 board pin map">
+  <rect x="60" y="40" width="860" height="180" rx="10" fill="#161a21" stroke="#3a4150" stroke-width="1.5"/>
+  <rect x="36" y="112" width="36" height="36" rx="3" fill="#b8bec7"/>
+  <text class="silk" x="80" y="135">USB</text>
+  <rect x="640" y="100" width="250" height="62" rx="4" fill="#8d939c" stroke="#c3c8cf"/>
+  <text x="765" y="136" text-anchor="middle" fill="#1b1f27">ESP32 module</text>
+<circle cx="130" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="130" y="90" text-anchor="middle" class="silk">V5</text>
+<circle cx="170" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="170" y="90" text-anchor="middle" class="silk">CMD</text>
+<circle cx="210" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="210" y="90" text-anchor="middle" class="silk">SD3</text>
+<circle cx="250" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="250" y="90" text-anchor="middle" class="silk">SD2</text>
+<circle cx="290" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="290" y="90" text-anchor="middle" class="silk">G13</text>
+<circle cx="330" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="330" y="90" text-anchor="middle" class="silk">GND</text>
+<circle cx="370" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="370" y="90" text-anchor="middle" class="silk">G12</text>
+<circle cx="410" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="410" y="90" text-anchor="middle" class="silk">G14</text>
+<circle cx="450" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="450" y="90" text-anchor="middle" class="silk">G27</text>
+<circle cx="490" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="490" y="90" text-anchor="middle" class="silk">G26</text>
+<circle cx="530" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="530" y="90" text-anchor="middle" class="silk">G25</text>
+<circle cx="570" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="570" y="90" text-anchor="middle" class="silk">G33</text>
+<circle cx="610" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="610" y="90" text-anchor="middle" class="silk">G32</text>
+<circle cx="650" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="650" y="90" text-anchor="middle" class="silk">G35</text>
+<circle cx="690" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="690" y="90" text-anchor="middle" class="silk">G34</text>
+<circle cx="730" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="730" y="90" text-anchor="middle" class="silk">SN</text>
+<circle cx="770" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="770" y="90" text-anchor="middle" class="silk">SP</text>
+<circle cx="810" cy="62" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="810" y="90" text-anchor="middle" class="silk">EN</text>
+<circle cx="850" cy="62" r="8" fill="#c9a227" stroke="#1f4fd6" stroke-width="4"/><text x="850" y="90" text-anchor="middle" class="silk">3V3</text>
+<text x="850" y="28" text-anchor="middle" class="call">VCC</text>
+<circle cx="130" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="130" y="178" text-anchor="middle" class="silk">CLK</text>
+<circle cx="170" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="170" y="178" text-anchor="middle" class="silk">SD0</text>
+<circle cx="210" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="210" y="178" text-anchor="middle" class="silk">SD1</text>
+<circle cx="250" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="250" y="178" text-anchor="middle" class="silk">G15</text>
+<circle cx="290" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="290" y="178" text-anchor="middle" class="silk">G2</text>
+<circle cx="330" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="330" y="178" text-anchor="middle" class="silk">G0</text>
+<circle cx="370" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="370" y="178" text-anchor="middle" class="silk">G4</text>
+<circle cx="410" cy="198" r="8" fill="#c9a227" stroke="#1f4fd6" stroke-width="4"/><text x="410" y="178" text-anchor="middle" class="silk">G16</text>
+<text x="410" y="250" text-anchor="middle" class="call">RXD</text>
+<circle cx="450" cy="198" r="8" fill="#c9a227" stroke="#1f4fd6" stroke-width="4"/><text x="450" y="178" text-anchor="middle" class="silk">G17</text>
+<text x="450" y="250" text-anchor="middle" class="call">TXD</text>
+<circle cx="490" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="490" y="178" text-anchor="middle" class="silk">G5</text>
+<circle cx="530" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="530" y="178" text-anchor="middle" class="silk">G18</text>
+<circle cx="570" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="570" y="178" text-anchor="middle" class="silk">G19</text>
+<circle cx="610" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="610" y="178" text-anchor="middle" class="silk">GND</text>
+<circle cx="650" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="650" y="178" text-anchor="middle" class="silk">G21</text>
+<circle cx="690" cy="198" r="8" fill="#c9a227" stroke="#c4281c" stroke-width="4"/><text x="690" y="178" text-anchor="middle" class="silk">RXD</text>
+<circle cx="730" cy="198" r="8" fill="#c9a227" stroke="#c4281c" stroke-width="4"/><text x="730" y="178" text-anchor="middle" class="silk">TXD</text>
+<circle cx="770" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="770" y="178" text-anchor="middle" class="silk">G22</text>
+<circle cx="810" cy="198" r="8" fill="#c9a227" stroke="#6b5a17" stroke-width="1"/><text x="810" y="178" text-anchor="middle" class="silk">G23</text>
+<circle cx="850" cy="198" r="8" fill="#c9a227" stroke="#1f4fd6" stroke-width="4"/><text x="850" y="178" text-anchor="middle" class="silk">GND</text>
+<text x="850" y="250" text-anchor="middle" class="call">GND</text>
+<text x="710" y="250" text-anchor="middle" class="warn">not these (USB)</text>
+</svg>
+<figcaption>Board seen from the top, USB on the left. Blue rings: the four pins to use, labelled with the MAX3232 header pin that goes there. The board's own TXD/RXD belong to its USB port: leave them free.</figcaption>
+</figure>
+
+<h2>5. Desk test before the inverter</h2>
+<ol class="steps">
+<li>Wire only the MAX3232 header to the ESP32 and flash the firmware (section 6) over USB.</li>
+<li>Bridge DB9 sockets 2 and 3 with a short wire, from the front.</li>
+<li>Switch on <b>Debug logs</b> on the logger's page and watch the log: each command the ESP32 sends must come back, e.g. <code>&gt;&gt;&gt; "QPIGS…"</code> followed by <code>&lt;&lt;&lt; "QPIGS…"</code>. If nothing comes back, check the bridge contact and the module's power LED.</li>
+<li>Remove the bridge, wire the cable and the buck module, then plug the cable into the inverter's <b>WIFI</b> port. Values appear on the page within seconds.</li>
+</ol>
+
+<h2>6. Flashing the firmware</h2>
+<ol class="steps">
+<li>Install ESPHome (tested with 2026.11.2): <code>uv tool install esphome==2026.11.2</code></li>
+<li>Copy <code>secrets.example.yaml</code> to <code>secrets.yaml</code> and fill in your 2.4 GHz Wi-Fi, the page login and passwords.</li>
+<li>Connect the ESP32 by USB and run <code>esphome run fronus-logger.yaml</code>. If downloading the build tools from GitHub is slow, prefix it with <code>IDF_GITHUB_ASSETS=dl.espressif.com/github_assets</code>.</li>
+<li>Later updates go over Wi-Fi: <code>esphome run fronus-logger.yaml --device fronus-inverter.local</code></li>
+</ol>
+<div class="note">If the laptop does not see the board at all, the USB cable is charge-only. If it sees it but fails to talk ("error -71"), try another data cable without adapters, or another port.</div>
+
+<h2>7. The logger's web page</h2>
+<p>Open <code>http://fronus-inverter.local</code> (or the board's IP) and log in with the page username and password from <code>secrets.yaml</code>. It shows every live value, and these settings:</p>
+<table>
+<tr><th>Setting</th><th>What it does</th></tr>
+<tr><td>Backend URL / Backend token</td><td>Where to send readings, e.g. <code>https://your-server/api/v1/readings</code>, and the upload token created on the server. Empty URL: uploads off.</td></tr>
+<tr><td>Grid relay mode, on/off %</td><td>Drives GPIO25 for an external grid contactor (optional). It never changes the inverter's own mode.</td></tr>
+<tr><td>Debug logs</td><td>Off: only warnings and errors. On: every reading and upload.</td></tr>
+</table>
+<p>If the logger cannot join Wi-Fi it opens a hotspot, <code>Fronus-Logger-Setup</code>; connect to it and pick your network at <code>http://192.168.4.1</code>.</p>
+
+<h2>8. Grid relay (optional)</h2>
+<p>GPIO25 drives a relay module, which drives a contactor on the inverter's AC input. Wire it so the relay must be <b>energised to disconnect</b> the grid: a dead or restarting ESP32 then leaves the grid connected. The logger also reconnects the grid whenever the inverter stops answering, reports a fault or low battery. Use a contactor rated for the inverter's AC input current and have an electrician do the mains side.</p>
+
+<h2>9. Troubleshooting</h2>
+<table>
+<tr><th>Symptom</th><th>Fix</th></tr>
+<tr><td>Values stay "NA", log shows "poll timeout"</td><td>Swap the two data wires at the DB9. Still nothing: flash <code>fronus-probe.yaml</code>, which tries PI30 and Modbus at 2400 and 9600 baud and logs any answer.</td></tr>
+<tr><td>A stream of junk bytes on receive</td><td>The header TXD/RXD wires are swapped at the ESP32 (module output must go to GPIO16).</td></tr>
+<tr><td>"Upload status: Failed: HTTP 401"</td><td>Wrong or missing backend token.</td></tr>
+<tr><td>"Warning active" stays on at night</td><td>Bit 0 of the inverter's warning list; normal on some units with no solar input.</td></tr>
+<tr><td>A setting reaches the inverter but it behaves the same</td><td>Some firmware applies charger priority only at the next charging cycle or ignores it in line mode. Check the inverter's LCD menu.</td></tr>
+</table>
+<p class="small">Repositories: firmware github.com/kha333n/fronus-logger-esp32 · server github.com/kha333n/fronus-logger-server · Android app github.com/kha333n/fronus-logger-android</p>
+</body>
+</html>
