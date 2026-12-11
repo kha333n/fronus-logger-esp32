@@ -142,21 +142,16 @@ and reports it as `settings_rev` from then on. Every key is optional.
 | `grid_on_soc`, `grid_off_soc` | 5–95, 10–100 (%) | Grid relay output |
 | `output_priority` | 0–2 | Inverter, `POPnn` |
 | `charger_priority` | 1–3 (see above) | Inverter, `PCPnn` |
-| `max_charge_a` | 10–150 A | Inverter, `MCHGC0nn` |
-| `max_ac_charge_a` | 2–100 A | Inverter, `MUCHGC0nn` |
-| `bulk_v`, `float_v` | 48.0–58.4 V | Inverter, `PCVV`, `PBFT` |
-| `cutoff_v` | 40.0–48.0 V | Inverter, `PSDV` |
-| `back_to_grid_v` | 44–51 V | Inverter, `PBCV` |
-| `back_to_battery_v` | 0 (battery full) or 48–58 V | Inverter, `PBDV` |
-| `battery_type` | 0–9 | Inverter, `PBTnn` |
-| `input_range` | 0 appliance, 1 UPS | Inverter, `PGRnn` |
-| `buzzer`, `overload_bypass`, `power_saving`, `lcd_return`, `overload_restart`, `over_temp_restart`, `backlight`, `source_alarm`, `fault_record` | 1 on, 0 off | Inverter, `PE`/`PD` + flag letter a, b, j, k, u, v, x, y, z |
+
+Everything else the inverter reports (charging currents, bulk/float/cut-off and
+switch voltages, battery type, input range, the `QFLAG` on/off options) is
+reported only. The logger refuses to change it whatever the backend sends;
+set it on the inverter itself. The table that decides this (`writable`) is in
+`fronus-logger.yaml` (`on_boot`), with the commands in `inverter_settings.h`.
 
 The logger sends an inverter command only when the value differs from what the
-inverter reports, and ignores values outside the ranges above (the inverter
-refuses values it does not support). Inverter settings are stored in the
-inverter's EEPROM, so change them rarely. The table lives in
-`fronus-logger.yaml` (`on_boot`) and `inverter_settings.h`.
+inverter reports. Inverter settings are stored in the inverter's EEPROM, so
+change them rarely.
 
 ## Duplicates
 

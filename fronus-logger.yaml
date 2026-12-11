@@ -14,7 +14,7 @@
 substitutions:
   device_name: fronus-inverter
   friendly_name: Fronus Inverter
-  fw_version: "0.4.0"
+  fw_version: "0.4.1"
   timezone: Asia/Karachi
   web_user: !secret web_username
   web_pass: !secret web_password
@@ -37,18 +37,20 @@ esphome:
           // Inverter settings the backend may change: key, current value, allowed range, PI30 command.
           auto &inv = fronus::inverter();
           inv.hub = id(inverter0);
+          // Only the two priorities may be changed from the app; the rest is reported only
+          // and set on the inverter itself (true/false = writable).
           inv.numbers = {
-            {"output_priority", id(s_out_prio), 0, 2, "POP%02.0f", 0},
-            {"charger_priority", id(s_chg_prio), 1, 3, "PCP%02.0f", 0},   // 0 is refused by this inverter
-            {"max_charge_a", id(s_max_chg_a), 10, 150, "MCHGC0%02.0f", 0},
-            {"max_ac_charge_a", id(s_max_ac_chg_a), 2, 100, "MUCHGC0%02.0f", 0},
-            {"bulk_v", id(s_bulk_v), 48.0, 58.4, "PCVV%04.1f", 1},
-            {"float_v", id(s_float_v), 48.0, 58.4, "PBFT%04.1f", 1},
-            {"cutoff_v", id(s_cutoff_v), 40.0, 48.0, "PSDV%04.1f", 1},
-            {"back_to_grid_v", id(s_back_grid_v), 44.0, 51.0, "PBCV%04.1f", 1},
-            {"back_to_battery_v", id(s_back_batt_v), 0, 58.0, "PBDV%04.1f", 1},   // 0 = battery full
-            {"battery_type", id(s_batt_type), 0, 9, "PBT%02.0f", 0},
-            {"input_range", id(s_input_range), 0, 1, "PGR%02.0f", 0},
+            {"output_priority", id(s_out_prio), 0, 2, "POP%02.0f", 0, true},
+            {"charger_priority", id(s_chg_prio), 1, 3, "PCP%02.0f", 0, true},   // 0 is refused by this inverter
+            {"max_charge_a", id(s_max_chg_a), 10, 150, "MCHGC0%02.0f", 0, false},
+            {"max_ac_charge_a", id(s_max_ac_chg_a), 2, 100, "MUCHGC0%02.0f", 0, false},
+            {"bulk_v", id(s_bulk_v), 48.0, 58.4, "PCVV%04.1f", 1, false},
+            {"float_v", id(s_float_v), 48.0, 58.4, "PBFT%04.1f", 1, false},
+            {"cutoff_v", id(s_cutoff_v), 40.0, 48.0, "PSDV%04.1f", 1, false},
+            {"back_to_grid_v", id(s_back_grid_v), 44.0, 51.0, "PBCV%04.1f", 1, false},
+            {"back_to_battery_v", id(s_back_batt_v), 0, 58.0, "PBDV%04.1f", 1, false},   // 0 = battery full
+            {"battery_type", id(s_batt_type), 0, 9, "PBT%02.0f", 0, false},
+            {"input_range", id(s_input_range), 0, 1, "PGR%02.0f", 0, false},
           };
           inv.flags = {
             {"buzzer", 'a', id(f_buzzer)},

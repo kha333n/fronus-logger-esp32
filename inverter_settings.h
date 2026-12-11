@@ -26,9 +26,11 @@ struct NumberSetting {
   float lo, hi;                       // values outside this range are ignored
   const char *fmt;                    // e.g. "PBFT%04.1f"
   int decimals;                       // for reporting
+  bool writable;                      // false: reported only, never changed from the backend
 };
 
-// An on/off option from QFLAG, written with PE<x> (enable) / PD<x> (disable).
+// An on/off option from QFLAG, reported only (written with PE<x> / PD<x>,
+// which the logger does not send: these are set on the inverter itself).
 struct FlagSetting {
   const char *key;
   char letter;
@@ -46,14 +48,19 @@ inline Inverter &inverter() {
   return inv;
 }
 
-// Send a command for every setting in `s` whose value differs from the
-// inverter's. Unchanged values send nothing: the inverter stores settings in
-// memory with limited write cycles.
+// Send a command for every writable setting in `s` whose value differs from
+// the inverter's. Unchanged values send nothing: the inverter stores settings
+// in memory with limited write cycles. Settings that are not writable, and the
+// on/off options, are refused whatever the backend sends.
 inline void apply_inverter_settings(ArduinoJson::JsonObject s) {
   Inverter &inv = inverter();
   if (inv.hub == nullptr) return;
   for (const auto &n : inv.numbers) {
     if (!s[n.key].is<float>()) continue;
+    if (!n.writable) {
+      ESP_LOGW("settings", "Refused %s: set on the inverter only", n.key);
+      continue;
+    }
     const float want = s[n.key].as<float>();
     if (std::isnan(want) || want < n.lo || want > n.hi) {
       ESP_LOGW("settings", "Ignored %s=%.1f (allowed %.1f..%.1f)", n.key, want, n.lo, n.hi);
@@ -66,13 +73,7 @@ inline void apply_inverter_settings(ArduinoJson::JsonObject s) {
     inv.hub->queue_command(cmd);
   }
   for (const auto &f : inv.flags) {
-    if (!s[f.key].is<int>()) continue;
-    const bool want = s[f.key].as<int>() != 0;
-    if (f.now->has_state() && f.now->state == want) continue;
-    char cmd[8];
-    snprintf(cmd, sizeof(cmd), "P%c%c", want ? 'E' : 'D', f.letter);
-    ESP_LOGI("settings", "%s -> %s", f.key, cmd);
-    inv.hub->queue_command(cmd);
+    if (s[f.key].is<int>()) ESP_LOGW("settings", "Refused %s: set on the inverter only", f.key);
   }
 }
 
